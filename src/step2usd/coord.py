@@ -54,3 +54,15 @@ class CoordTransform:
     def vertices(self, verts: list[tuple]) -> list[tuple[float, float, float]]:
         """Transform a list of (x, y, z) tuples."""
         return [self.vertex(*v) for v in verts]
+
+    def normal(self, nx: float, ny: float, nz: float) -> tuple[float, float, float]:
+        """Transform a normal vector (rotation only, no scaling)."""
+        if self.input_up == "z" and self.output_up == "y":
+            return (nx, nz, -ny)
+        if self.input_up == "y" and self.output_up == "z":
+            return (nx, -nz, ny)
+        return (nx, ny, nz)
+
+    def normals(self, norms: list[tuple]) -> list[tuple[float, float, float]]:
+        """Transform a list of (nx, ny, nz) normal tuples."""
+        return [self.normal(*n) for n in norms]

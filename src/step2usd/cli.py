@@ -46,7 +46,10 @@ def parse_args(argv=None):
     disp = p.add_argument_group("display")
     disp.add_argument(
         "--color", type=float, nargs=3, metavar=("R", "G", "B"),
-        help="Display color for mesh, each 0.0-1.0")
+        help="Override display color (each 0.0-1.0). Disables auto-color.")
+    disp.add_argument(
+        "--no-color", action="store_true",
+        help="Disable color extraction from STEP file")
     disp.add_argument("--name", help="Root prim name (default: from filename)")
 
     fc = p.add_argument_group("FreeCAD")
@@ -97,7 +100,8 @@ def main(argv=None):
         sys.exit(1)
 
     # Step 2: Import STEP
-    from step2usd.tessellator import import_step, tessellate_objects
+    from step2usd.tessellator import (
+        import_step, tessellate_objects, tessellate_objects_with_face_colors)
     from step2usd.usd_writer import write_mesh, write_scene
     from step2usd.coord import CoordTransform
 
@@ -111,7 +115,33 @@ def main(argv=None):
     if not args.quiet:
         print(f"  {len(objects)} solids loaded ({t_import:.1f}s)")
 
-    # Step 3: Configure coordinate transform
+    # Step 3: Extract STEP colors (unless overridden or disabled)
+    color = tuple(args.color) if args.color else None
+    step_colors = None
+    obj_colors = None
+
+    if not color and not args.no_color:
+        try:
+            from step2usd.color_reader import read_step_colors, match_freecad_colors
+            if not args.quiet:
+                print("  Extracting STEP colors...")
+            color_info = read_step_colors(os.path.abspath(args.input))
+            if color_info and color_info["num_colored_shapes"] > 0:
+                obj_colors = match_freecad_colors(objects, color_info)
+                n_colored = sum(1 for c in obj_colors if c is not None)
+                if not args.quiet:
+                    print(f"  {n_colored} objects with colors "
+                          f"({color_info['num_colored_shapes']} STEP shapes)")
+                # Convert ShapeColor objects to (r, g, b) tuples
+                obj_colors = [c.rgb() if c else None for c in obj_colors]
+            elif color_info:
+                if not args.quiet:
+                    print("  No colors found in STEP file")
+        except Exception as e:
+            if not args.quiet:
+                print(f"  Color extraction skipped: {e}")
+
+    # Step 4: Configure coordinate transform
     ct = CoordTransform(
         input_up=args.input_up,
         output_up=args.output_up,
@@ -120,34 +150,41 @@ def main(argv=None):
         extra_scale=args.scale,
     )
 
-    color = tuple(args.color) if args.color else None
-
-    # Step 4: Tessellate and write
+    # Step 5: Tessellate and write
     t0 = time.time()
 
     if args.split == "solid":
         # One mesh per STEP solid → scene file with children
         meshes = {}
+        face_colors_map = {}
+        normals_map = {}
         for i, obj in enumerate(objects):
             label = getattr(obj, "Label", f"Solid_{i}").replace(" ", "_")
-            # Make label a valid USD prim name
             safe = "".join(c if c.isalnum() or c == "_" else "_" for c in label)
             if safe and not (safe[0].isalpha() or safe[0] == "_"):
                 safe = "_" + safe
 
-            verts, face_idx, n_tri = tessellate_objects(
-                [obj],
+            oc = [obj_colors[i]] if obj_colors and i < len(obj_colors) else None
+            verts, face_idx, n_tri, fc, norms = tessellate_objects_with_face_colors(
+                [obj], object_colors=oc,
                 linear_deflection=args.linear_deflection,
                 angular_deflection=args.angular_deflection)
 
             if n_tri == 0:
                 continue
 
+            if norms:
+                norms = ct.normals(norms)
+                normals_map[safe] = norms
             verts = ct.vertices(verts)
             meshes[safe] = (verts, face_idx, n_tri)
+            if fc:
+                face_colors_map[safe] = fc
 
-        colors = {name: color for name in meshes} if color else None
-        write_scene(meshes, output_path, colors=colors,
+        colors_dict = {name: color for name in meshes} if color else None
+        write_scene(meshes, output_path, colors=colors_dict,
+                    face_colors_map=face_colors_map or None,
+                    normals_map=normals_map or None,
                     root_name=prim_name,
                     meters_per_unit=ct.usd_meters_per_unit,
                     up_axis=ct.usd_up_axis)
@@ -159,15 +196,18 @@ def main(argv=None):
 
     else:
         # Single combined mesh
-        verts, face_idx, n_tri = tessellate_objects(
-            objects,
+        verts, face_idx, n_tri, face_colors, norms = tessellate_objects_with_face_colors(
+            objects, object_colors=obj_colors,
             linear_deflection=args.linear_deflection,
             angular_deflection=args.angular_deflection)
 
+        if norms:
+            norms = ct.normals(norms)
         verts = ct.vertices(verts)
 
         write_mesh(verts, face_idx, n_tri, output_path,
                    prim_name=prim_name, color=color,
+                   face_colors=face_colors, normals=norms,
                    meters_per_unit=ct.usd_meters_per_unit,
                    up_axis=ct.usd_up_axis)
 
